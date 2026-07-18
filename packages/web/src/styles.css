@@ -1,0 +1,435 @@
+/* TokenLens dashboard chrome. Palette per the validated reference instance
+   (see docs): series/status colors validated for light + dark surfaces. */
+:root {
+  color-scheme: light;
+  --page: #f9f9f7;
+  --surface-1: #fcfcfb;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #898781;
+  --grid: #e1e0d9;
+  --baseline: #c3c2b7;
+  --border: rgba(11, 11, 11, 0.1);
+  --series-1: #2a78d6;
+  --series-1-track: #cde2fb;
+  --status-good: #0ca30c;
+  --status-warning: #fab219;
+  --status-serious: #ec835a;
+  --status-critical: #d03b3b;
+  --delta-good: #006300;
+  --delta-bad: #d03b3b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0d0d0d;
+    --surface-1: #1a1a19;
+    --text-primary: #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --grid: #2c2c2a;
+    --baseline: #383835;
+    --border: rgba(255, 255, 255, 0.1);
+    --series-1: #3987e5;
+    --series-1-track: #104281;
+    --delta-good: #0ca30c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.layout {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 24px 20px 60px;
+}
+
+.masthead {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.masthead h1 {
+  font-size: 20px;
+  font-weight: 650;
+  margin: 0;
+}
+
+.masthead .tagline {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* Filters: one row, above everything they scope. */
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 20px;
+  flex-wrap: wrap;
+}
+
+.filters .range-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface-1);
+}
+
+.filters .range-group button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.filters .range-group button:hover {
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.filters .range-group button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--series-1) 12%, transparent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.filters select {
+  appearance: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 28px 6px 12px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23898781' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+
+.stale {
+  opacity: 0.55;
+  transition: opacity 0.15s ease;
+}
+
+/* Cards */
+.card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+
+.card h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0 0 12px;
+}
+
+.grid-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.grid-two {
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 900px) {
+  .grid-two {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Stat tiles */
+.tile .label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.tile .value {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.tile .delta {
+  font-size: 12px;
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+
+.tile .delta .dir-good {
+  color: var(--delta-good);
+  font-weight: 600;
+}
+
+.tile .delta .dir-bad {
+  color: var(--delta-bad);
+  font-weight: 600;
+}
+
+/* Chart scaffolding */
+.chart-wrap {
+  position: relative;
+}
+
+.chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  padding: 8px 10px;
+  font-size: 12px;
+  min-width: 130px;
+  z-index: 5;
+}
+
+.tooltip .t-label {
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.tooltip .t-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tooltip .t-key {
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--series-1);
+}
+
+.tooltip .t-value {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.tooltip .t-series {
+  color: var(--text-secondary);
+}
+
+/* Breakdown bars + table */
+.bars-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.bars-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 4px 8px 8px 0;
+  border-bottom: 1px solid var(--grid);
+}
+
+.bars-table th.num,
+.bars-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.bars-table td {
+  padding: 7px 8px 7px 0;
+  border-bottom: 1px solid var(--grid);
+  vertical-align: middle;
+}
+
+.bars-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.bars-table tr:hover td {
+  background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+}
+
+.bar-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 140px;
+}
+
+.bar-track {
+  flex: 1;
+  height: 14px;
+}
+
+.bar-track rect.data {
+  fill: var(--series-1);
+}
+
+/* Recommendations */
+.rec {
+  display: flex;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--grid);
+}
+
+.rec:last-child {
+  border-bottom: 0;
+}
+
+.rec .badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 11px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.badge.info {
+  background: color-mix(in srgb, var(--series-1) 14%, transparent);
+  color: var(--text-primary);
+}
+
+.badge.warning {
+  background: color-mix(in srgb, var(--status-warning) 22%, transparent);
+  color: var(--text-primary);
+}
+
+.badge.critical {
+  background: color-mix(in srgb, var(--status-critical) 18%, transparent);
+  color: var(--text-primary);
+}
+
+.rec .rec-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.rec .rec-desc {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.rec .rec-savings {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--delta-good);
+  font-weight: 600;
+}
+
+/* Budget meters */
+.budget {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--grid);
+}
+
+.budget:last-child {
+  border-bottom: 0;
+}
+
+.budget .b-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.budget .b-name {
+  font-weight: 600;
+}
+
+.budget .b-nums {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.meter {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--series-1-track);
+  overflow: hidden;
+}
+
+.meter.warn {
+  background: color-mix(in srgb, var(--status-warning) 25%, var(--surface-1));
+}
+
+.meter.over {
+  background: color-mix(in srgb, var(--status-critical) 25%, var(--surface-1));
+}
+
+.meter .fill {
+  height: 100%;
+  border-radius: 4px;
+  background: var(--series-1);
+}
+
+.meter .fill.warn {
+  background: var(--status-warning);
+}
+
+.meter .fill.over {
+  background: var(--status-critical);
+}
+
+.budget .b-projection {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.empty {
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 8px 0;
+}
+
+.error-banner {
+  background: color-mix(in srgb, var(--status-critical) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-critical) 40%, transparent);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 13px;
+}

@@ -1,0 +1,21 @@
+{
+  "name": "tokenlens",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TokenLens — fullstack LLM token observability & optimization platform",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspace @tokenlens/sdk --workspace @tokenlens/server --workspace @tokenlens/web",
+    "test": "npm test --workspace @tokenlens/server",
+    "seed": "npm run seed --workspace @tokenlens/server",
+    "start": "npm run start --workspace @tokenlens/server",
+    "dev:server": "npm run dev --workspace @tokenlens/server",
+    "dev:web": "npm run dev --workspace @tokenlens/web"
+  }
+}
