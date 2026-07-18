@@ -28,12 +28,12 @@ describe("PricingCatalog", () => {
     expect(cost).toBeCloseTo(DEFAULT_PRICING.inputPerMTok, 6);
   });
 
-  it("persists overrides to the database and reloads them", () => {
-    const db = memDb();
-    const catalog = new PricingCatalog(db);
-    catalog.set("gpt-4o-mini", { inputPerMTok: 0.15, outputPerMTok: 0.6 });
+  it("persists overrides to the database and reloads them", async () => {
+    const db = await memDb();
+    const catalog = await new PricingCatalog(db).load();
+    await catalog.set("gpt-4o-mini", { inputPerMTok: 0.15, outputPerMTok: 0.6 });
     // A fresh catalog on the same db sees the override.
-    const reloaded = new PricingCatalog(db);
+    const reloaded = await new PricingCatalog(db).load();
     expect(reloaded.get("gpt-4o-mini")).toEqual({
       inputPerMTok: 0.15,
       outputPerMTok: 0.6,
@@ -42,9 +42,9 @@ describe("PricingCatalog", () => {
     });
   });
 
-  it("override wins over builtin", () => {
+  it("override wins over builtin", async () => {
     const catalog = new PricingCatalog();
-    catalog.set("claude-haiku-4-5", { inputPerMTok: 2, outputPerMTok: 10 });
+    await catalog.set("claude-haiku-4-5", { inputPerMTok: 2, outputPerMTok: 10 });
     expect(catalog.get("claude-haiku-4-5").inputPerMTok).toBe(2);
     expect(BUILTIN_PRICING["claude-haiku-4-5"].inputPerMTok).toBe(1);
   });

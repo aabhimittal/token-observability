@@ -1,15 +1,16 @@
-import { insertEvent, openDb, type Db, type UsageEventInput } from "../src/db.js";
+import { insertEvent, type UsageEventInput } from "../src/db.js";
+import { openStorage, type SqlDriver } from "../src/storage.js";
 import { PricingCatalog } from "../src/pricing.js";
 
-export function memDb(): Db {
-  return openDb(":memory:");
+export function memDb(): Promise<SqlDriver> {
+  return openStorage(":memory:");
 }
 
-export function seedEvent(
-  db: Db,
+export async function seedEvent(
+  db: SqlDriver,
   pricing: PricingCatalog,
   e: Partial<UsageEventInput> & { model: string },
-): number {
+): Promise<number> {
   const full: UsageEventInput = {
     project: "test-project",
     provider: "anthropic",

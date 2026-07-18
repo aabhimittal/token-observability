@@ -20,6 +20,8 @@ export interface TimeseriesPoint {
   events: number;
   promptTokens: number;
   completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   totalTokens: number;
   costUsd: number;
 }
@@ -29,9 +31,25 @@ export interface BreakdownRow {
   events: number;
   promptTokens: number;
   completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   totalTokens: number;
   costUsd: number;
   avgLatencyMs: number | null;
+}
+
+export interface AlertHistoryRow {
+  id: number;
+  budgetId: number;
+  project: string;
+  period: string;
+  severity: "warning" | "critical";
+  periodStart: string;
+  spendUsd: number;
+  limitUsd: number;
+  projectedUsd: number;
+  delivered: boolean;
+  createdAt: string;
 }
 
 export type Severity = "info" | "warning" | "critical";

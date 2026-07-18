@@ -2,17 +2,25 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createApp } from "../src/app.js";
+import { PricingCatalog } from "../src/pricing.js";
+import type { SqlDriver } from "../src/storage.js";
 import { memDb } from "./helpers.js";
 
 let server: Server;
 let base: string;
 
-beforeAll(async () => {
-  const app = createApp({ db: memDb() });
-  await new Promise<void>((resolve) => {
-    server = app.listen(0, resolve);
+async function startApp(apiKey?: string): Promise<{ server: Server; base: string; db: SqlDriver }> {
+  const db = await memDb();
+  const pricing = await new PricingCatalog(db).load();
+  const app = createApp({ db, pricing, apiKey });
+  const srv: Server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
   });
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`;
+  return { server: srv, base: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/v1`, db };
+}
+
+beforeAll(async () => {
+  ({ server, base } = await startApp());
 });
 
 afterAll(() => {
@@ -20,10 +28,12 @@ afterAll(() => {
 });
 
 describe("API", () => {
-  it("responds to health checks", async () => {
+  it("responds to health checks with the backend name", async () => {
     const res = await fetch(`${base}/health`);
     expect(res.status).toBe(200);
-    expect(((await res.json()) as { status: string }).status).toBe("ok");
+    const body = (await res.json()) as { status: string; backend: string };
+    expect(body.status).toBe("ok");
+    expect(body.backend).toBe("sqlite");
   });
 
   it("ingests a single event and computes cost from the catalog", async () => {
@@ -71,16 +81,24 @@ describe("API", () => {
     expect(res.status).toBe(400);
   });
 
-  it("serves timeseries and breakdown", async () => {
+  it("serves timeseries with token composition and breakdown", async () => {
     const ts = await fetch(`${base}/metrics/timeseries?days=7`);
     expect(ts.status).toBe(200);
-    const tsBody = (await ts.json()) as { interval: string; points: unknown[] };
+    const tsBody = (await ts.json()) as {
+      interval: string;
+      points: Array<{ cacheReadTokens: number; cacheWriteTokens: number }>;
+    };
     expect(tsBody.interval).toBe("day");
     expect(tsBody.points.length).toBeGreaterThan(0);
+    expect(tsBody.points[0].cacheReadTokens).toBeDefined();
+    expect(tsBody.points[0].cacheWriteTokens).toBeDefined();
 
     const bd = await fetch(`${base}/metrics/breakdown?by=model`);
     const bdBody = (await bd.json()) as { rows: Array<{ key: string }> };
     expect(bdBody.rows.map((r) => r.key)).toContain("claude-opus-4-8");
+
+    const bdTokens = await fetch(`${base}/metrics/breakdown?by=project&orderBy=tokens`);
+    expect(bdTokens.status).toBe(200);
   });
 
   it("rejects unknown breakdown dimensions", async () => {
@@ -125,15 +143,38 @@ describe("API", () => {
     expect(res.status).toBe(200);
     expect(Array.isArray(((await res.json()) as { recommendations: unknown[] }).recommendations)).toBe(true);
   });
+
+  it("manages alert channels without exposing secrets, and runs checks", async () => {
+    const create = await fetch(`${base}/alerts/channels`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/hook", secret: "hook-secret-1" }),
+    });
+    expect(create.status).toBe(201);
+    const created = (await create.json()) as { id: number; hasSecret: boolean };
+    expect(created.hasSecret).toBe(true);
+
+    const list = await fetch(`${base}/alerts/channels`);
+    const channels = ((await list.json()) as { channels: Array<Record<string, unknown>> }).channels;
+    expect(channels).toHaveLength(1);
+    expect(channels[0].hasSecret).toBe(true);
+    expect(channels[0].secret).toBeUndefined();
+
+    const check = await fetch(`${base}/alerts/check`, { method: "POST" });
+    expect(check.status).toBe(200);
+    expect(Array.isArray(((await check.json()) as { fired: unknown[] }).fired)).toBe(true);
+
+    const history = await fetch(`${base}/alerts/history`);
+    expect(history.status).toBe(200);
+
+    const del = await fetch(`${base}/alerts/channels/${created.id}`, { method: "DELETE" });
+    expect(del.status).toBe(204);
+  });
 });
 
 describe("API auth", () => {
   it("enforces x-api-key when configured", async () => {
-    const app = createApp({ db: memDb(), apiKey: "secret" });
-    const authServer: Server = await new Promise((resolve) => {
-      const s = app.listen(0, () => resolve(s));
-    });
-    const authBase = `http://127.0.0.1:${(authServer.address() as AddressInfo).port}/api/v1`;
+    const { server: authServer, base: authBase } = await startApp("secret");
     try {
       expect((await fetch(`${authBase}/health`)).status).toBe(200); // health stays open
       expect((await fetch(`${authBase}/metrics/summary`)).status).toBe(401);

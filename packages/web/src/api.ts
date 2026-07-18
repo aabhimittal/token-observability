@@ -1,4 +1,11 @@
-import type { BreakdownRow, BudgetStatus, Recommendation, Summary, TimeseriesPoint } from "./types";
+import type {
+  AlertHistoryRow,
+  BreakdownRow,
+  BudgetStatus,
+  Recommendation,
+  Summary,
+  TimeseriesPoint,
+} from "./types";
 
 export interface QueryFilters {
   project?: string;
@@ -21,8 +28,9 @@ export const api = {
   summary: (f: QueryFilters) => get<Summary>(`/api/v1/metrics/summary?${qs(f)}`),
   timeseries: (f: QueryFilters) =>
     get<{ points: TimeseriesPoint[] }>(`/api/v1/metrics/timeseries?${qs(f, { interval: "day" })}`),
-  breakdown: (f: QueryFilters, by: string) =>
-    get<{ rows: BreakdownRow[] }>(`/api/v1/metrics/breakdown?${qs(f, { by })}`),
+  breakdown: (f: QueryFilters, by: string, orderBy: "cost" | "tokens" = "cost") =>
+    get<{ rows: BreakdownRow[] }>(`/api/v1/metrics/breakdown?${qs(f, { by, orderBy })}`),
+  alertHistory: () => get<{ alerts: AlertHistoryRow[] }>("/api/v1/alerts/history?limit=10"),
   recommendations: (f: QueryFilters) =>
     get<{ recommendations: Recommendation[] }>(`/api/v1/recommendations?${qs(f)}`),
   budgets: () => get<{ budgets: BudgetStatus[] }>("/api/v1/budgets"),

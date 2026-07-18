@@ -1,4 +1,4 @@
-import type { Db } from "./db.js";
+import { greatest2, type SqlDriver } from "./storage.js";
 import type { Filters } from "./analytics.js";
 import { PricingCatalog, round6 } from "./pricing.js";
 
@@ -50,27 +50,29 @@ function scopeSql(w: WindowOpts): { sql: string; params: (string | number)[] } {
 }
 
 /** Repeated identical prompts that are not being served from cache. */
-function cacheOpportunities(db: Db, pricing: PricingCatalog, w: WindowOpts): Recommendation[] {
+async function cacheOpportunities(
+  db: SqlDriver,
+  pricing: PricingCatalog,
+  w: WindowOpts,
+): Promise<Recommendation[]> {
   const { sql, params } = scopeSql(w);
-  const rows = db
-    .prepare(
-      `SELECT prompt_hash, model, project, COUNT(*) AS hits,
-              AVG(prompt_tokens) AS avg_prompt_tokens,
-              SUM(cache_read_tokens) AS cache_read_tokens
-       FROM events
-       WHERE ${sql} AND prompt_hash != ''
-       GROUP BY prompt_hash, model, project
-       HAVING hits >= 3 AND cache_read_tokens = 0 AND avg_prompt_tokens >= 1024
-       ORDER BY hits * avg_prompt_tokens DESC
-       LIMIT 25`,
-    )
-    .all(...params) as unknown as Array<{
+  const rows = await db.all<{
     prompt_hash: string;
     model: string;
     project: string;
     hits: number;
     avg_prompt_tokens: number;
-  }>;
+  }>(
+    `SELECT prompt_hash, model, project, COUNT(*) AS hits,
+            AVG(prompt_tokens) AS avg_prompt_tokens
+     FROM events
+     WHERE ${sql} AND prompt_hash != ''
+     GROUP BY prompt_hash, model, project
+     HAVING COUNT(*) >= 3 AND SUM(cache_read_tokens) = 0 AND AVG(prompt_tokens) >= 1024
+     ORDER BY COUNT(*) * AVG(prompt_tokens) DESC
+     LIMIT 25`,
+    params,
+  );
 
   if (rows.length === 0) return [];
 
@@ -109,17 +111,13 @@ function cacheOpportunities(db: Db, pricing: PricingCatalog, w: WindowOpts): Rec
 }
 
 /** Premium models doing short-completion work a cheaper tier could handle. */
-function modelRightsizing(db: Db, pricing: PricingCatalog, w: WindowOpts): Recommendation[] {
+async function modelRightsizing(
+  db: SqlDriver,
+  pricing: PricingCatalog,
+  w: WindowOpts,
+): Promise<Recommendation[]> {
   const { sql, params } = scopeSql(w);
-  const rows = db
-    .prepare(
-      `SELECT model, COUNT(*) AS events, SUM(cost_usd) AS cost,
-              AVG(completion_tokens) AS avg_completion, AVG(prompt_tokens) AS avg_prompt,
-              SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens
-       FROM events WHERE ${sql}
-       GROUP BY model`,
-    )
-    .all(...params) as unknown as Array<{
+  const rows = await db.all<{
     model: string;
     events: number;
     cost: number;
@@ -127,7 +125,14 @@ function modelRightsizing(db: Db, pricing: PricingCatalog, w: WindowOpts): Recom
     avg_prompt: number;
     prompt_tokens: number;
     completion_tokens: number;
-  }>;
+  }>(
+    `SELECT model, COUNT(*) AS events, SUM(cost_usd) AS cost,
+            AVG(completion_tokens) AS avg_completion, AVG(prompt_tokens) AS avg_prompt,
+            SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens
+     FROM events WHERE ${sql}
+     GROUP BY model`,
+    params,
+  );
 
   const recs: Recommendation[] = [];
   const days = windowDays(w);
@@ -165,20 +170,13 @@ function modelRightsizing(db: Db, pricing: PricingCatalog, w: WindowOpts): Recom
 }
 
 /** Operations whose prompts dwarf their completions. */
-function promptBloat(db: Db, pricing: PricingCatalog, w: WindowOpts): Recommendation[] {
+async function promptBloat(
+  db: SqlDriver,
+  pricing: PricingCatalog,
+  w: WindowOpts,
+): Promise<Recommendation[]> {
   const { sql, params } = scopeSql(w);
-  const rows = db
-    .prepare(
-      `SELECT project, operation, model, COUNT(*) AS events,
-              AVG(prompt_tokens) AS avg_prompt, AVG(completion_tokens) AS avg_completion,
-              SUM(prompt_tokens) AS prompt_tokens
-       FROM events WHERE ${sql}
-       GROUP BY project, operation, model
-       HAVING events >= 20 AND avg_prompt >= 4000 AND avg_prompt >= 10 * MAX(avg_completion, 1)
-       ORDER BY prompt_tokens DESC
-       LIMIT 10`,
-    )
-    .all(...params) as unknown as Array<{
+  const rows = await db.all<{
     project: string;
     operation: string;
     model: string;
@@ -186,7 +184,18 @@ function promptBloat(db: Db, pricing: PricingCatalog, w: WindowOpts): Recommenda
     avg_prompt: number;
     avg_completion: number;
     prompt_tokens: number;
-  }>;
+  }>(
+    `SELECT project, operation, model, COUNT(*) AS events,
+            AVG(prompt_tokens) AS avg_prompt, AVG(completion_tokens) AS avg_completion,
+            SUM(prompt_tokens) AS prompt_tokens
+     FROM events WHERE ${sql}
+     GROUP BY project, operation, model
+     HAVING COUNT(*) >= 20 AND AVG(prompt_tokens) >= 4000
+        AND AVG(prompt_tokens) >= 10 * ${greatest2(db.dialect, "AVG(completion_tokens)", "1")}
+     ORDER BY SUM(prompt_tokens) DESC
+     LIMIT 10`,
+    params,
+  );
 
   const days = windowDays(w);
   return rows.map((r) => {
@@ -218,19 +227,31 @@ function promptBloat(db: Db, pricing: PricingCatalog, w: WindowOpts): Recommenda
   });
 }
 
+export interface BudgetStatusRow {
+  id: number;
+  project: string;
+  period: "daily" | "monthly";
+  limitUsd: number;
+  spendUsd: number;
+  projectedUsd: number;
+  utilization: number;
+  projectedUtilization: number;
+  /** ISO start of the current budget period */
+  periodStart: string;
+}
+
 /** Projected spend vs configured budgets. */
-export function budgetStatus(db: Db, now: Date = new Date()) {
-  const budgets = db
-    .prepare("SELECT id, project, period, limit_usd, created_at FROM budgets ORDER BY project")
-    .all() as unknown as Array<{
+export async function budgetStatus(db: SqlDriver, now: Date = new Date()): Promise<BudgetStatusRow[]> {
+  const budgets = await db.all<{
     id: number;
     project: string;
     period: "daily" | "monthly";
     limit_usd: number;
     created_at: string;
-  }>;
+  }>("SELECT id, project, period, limit_usd, created_at FROM budgets ORDER BY project");
 
-  return budgets.map((b) => {
+  const out: BudgetStatusRow[] = [];
+  for (const b of budgets) {
     let periodStart: Date;
     let periodLengthMs: number;
     if (b.period === "daily") {
@@ -241,13 +262,14 @@ export function budgetStatus(db: Db, now: Date = new Date()) {
       const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
       periodLengthMs = periodEnd.getTime() - periodStart.getTime();
     }
-    const row = db
-      .prepare("SELECT SUM(cost_usd) AS cost FROM events WHERE project = ? AND ts >= ? AND ts < ?")
-      .get(b.project, periodStart.toISOString(), now.toISOString()) as unknown as { cost: number | null };
-    const spend = row.cost ?? 0;
+    const row = await db.get<{ cost: number | null }>(
+      "SELECT SUM(cost_usd) AS cost FROM events WHERE project = ? AND ts >= ? AND ts < ?",
+      [b.project, periodStart.toISOString(), now.toISOString()],
+    );
+    const spend = row?.cost ?? 0;
     const elapsed = Math.max(now.getTime() - periodStart.getTime(), 1);
     const projected = round6((spend / elapsed) * periodLengthMs);
-    return {
+    out.push({
       id: b.id,
       project: b.project,
       period: b.period,
@@ -256,12 +278,15 @@ export function budgetStatus(db: Db, now: Date = new Date()) {
       projectedUsd: projected,
       utilization: round6(spend / b.limit_usd),
       projectedUtilization: round6(projected / b.limit_usd),
-    };
-  });
+      periodStart: periodStart.toISOString(),
+    });
+  }
+  return out;
 }
 
-function budgetRisks(db: Db, w: WindowOpts, now: Date): Recommendation[] {
-  return budgetStatus(db, now)
+async function budgetRisks(db: SqlDriver, w: WindowOpts, now: Date): Promise<Recommendation[]> {
+  const status = await budgetStatus(db, now);
+  return status
     .filter((s) => (w.project ? s.project === w.project : true))
     .filter((s) => s.utilization >= 1 || s.projectedUtilization >= 0.85)
     .map((s) => {
@@ -282,15 +307,14 @@ function budgetRisks(db: Db, w: WindowOpts, now: Date): Recommendation[] {
 }
 
 /** Models whose p95 latency is far above their own median. */
-function latencyOutliers(db: Db, w: WindowOpts): Recommendation[] {
+async function latencyOutliers(db: SqlDriver, w: WindowOpts): Promise<Recommendation[]> {
   const { sql, params } = scopeSql(w);
-  const rows = db
-    .prepare(
-      `SELECT model, latency_ms FROM events
-       WHERE ${sql} AND latency_ms IS NOT NULL
-       ORDER BY model, latency_ms`,
-    )
-    .all(...params) as unknown as Array<{ model: string; latency_ms: number }>;
+  const rows = await db.all<{ model: string; latency_ms: number }>(
+    `SELECT model, latency_ms FROM events
+     WHERE ${sql} AND latency_ms IS NOT NULL
+     ORDER BY model, latency_ms`,
+    params,
+  );
 
   const byModel = new Map<string, number[]>();
   for (const r of rows) {
@@ -322,24 +346,26 @@ function latencyOutliers(db: Db, w: WindowOpts): Recommendation[] {
 
 const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, warning: 1, info: 2 };
 
-export function recommendations(
-  db: Db,
+export async function recommendations(
+  db: SqlDriver,
   pricing: PricingCatalog,
   f: Filters = {},
   now: Date = new Date(),
-): Recommendation[] {
+): Promise<Recommendation[]> {
   const w: WindowOpts = {
     from: f.from ?? new Date(now.getTime() - 30 * 86_400_000).toISOString(),
     to: f.to ?? now.toISOString(),
     project: f.project,
   };
-  const recs = [
-    ...budgetRisks(db, w, now),
-    ...cacheOpportunities(db, pricing, w),
-    ...modelRightsizing(db, pricing, w),
-    ...promptBloat(db, pricing, w),
-    ...latencyOutliers(db, w),
-  ];
+  const recs = (
+    await Promise.all([
+      budgetRisks(db, w, now),
+      cacheOpportunities(db, pricing, w),
+      modelRightsizing(db, pricing, w),
+      promptBloat(db, pricing, w),
+      latencyOutliers(db, w),
+    ])
+  ).flat();
   return recs.sort(
     (a, b) =>
       SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] ||

@@ -23,8 +23,8 @@ overruns, and latency outliers.
 
 | Package | Description |
 |---|---|
-| `@tokenlens/server` | Express API + SQLite storage (Node's built-in `node:sqlite`, zero native deps), analytics queries, pricing catalog, recommendation engine, budgets |
-| `@tokenlens/web` | React (Vite) dashboard: stat tiles with period deltas, spend/token time series, cost-by-model breakdown, budget meters, recommendations — light & dark themes |
+| `@tokenlens/server` | Express API with pluggable storage (SQLite via Node's built-in `node:sqlite`, or PostgreSQL via `pg`), analytics queries, pricing catalog, recommendation engine, budgets, and budget-breach webhook alerting |
+| `@tokenlens/web` | React (Vite) dashboard: stat tiles with period deltas, spend time series, daily token-composition stack, "where tokens go" breakdown, cost-by-model, budget meters + recent alerts, recommendations — light & dark themes |
 | `@tokenlens/sdk` | Zero-dependency instrumentation client: batched event recording, call timing, Anthropic usage mapping, prompt hashing |
 
 ## Quickstart
@@ -48,8 +48,20 @@ For development: `npm run dev:server` (API on :8787) and `npm run dev:web`
 | Env var | Default | Purpose |
 |---|---|---|
 | `PORT` | `8787` | HTTP port |
-| `TOKENLENS_DB` | `tokenlens.db` | SQLite database path |
+| `TOKENLENS_DATABASE_URL` | *(unset)* | `postgres://user:pass@host:5432/db` selects the PostgreSQL backend |
+| `TOKENLENS_DB` | `tokenlens.db` | SQLite database path (used when no Postgres URL is set) |
 | `TOKENLENS_API_KEY` | *(unset)* | When set, all `/api/v1/*` routes (except `/health`) require it via `x-api-key` or `Authorization: Bearer` |
+| `TOKENLENS_ALERT_INTERVAL_MS` | `60000` | Budget-alert evaluation interval; `0` disables the loop |
+| `TOKENLENS_ALERT_WARN_AT` | `0.85` | Projected-utilization threshold that fires a warning alert |
+
+### Storage backends
+
+The default is SQLite — zero dependencies, one file, ideal for a single node.
+Set `TOKENLENS_DATABASE_URL` to a `postgres://` URL to run on PostgreSQL for
+multi-instance deployments or larger retention windows. Both backends share
+one schema and the exact same SQL surface; the Postgres path is covered by a
+conformance test suite that runs against a real `postgres:16` service in CI
+(`TEST_PG_URL` enables it locally).
 
 ## Instrumenting your app
 
@@ -98,8 +110,46 @@ All routes are under `/api/v1`.
 | `GET /recommendations` | Optimization findings (see below) |
 | `GET /pricing` · `PUT /pricing/:model` | View catalog / register custom per-MTok pricing |
 | `GET /budgets` · `POST /budgets` · `DELETE /budgets/:id` | Budgets with live spend + projection |
+| `GET /alerts/channels` · `POST /alerts/channels` · `DELETE /alerts/channels/:id` | Webhook endpoints for budget alerts (`{ url, secret? }`; secrets are write-only) |
+| `GET /alerts/history` | Alerts fired so far (per budget, per period, per severity) |
+| `POST /alerts/check` | Evaluate budgets now and fire any newly crossed thresholds |
 
 Common query filters: `project`, `model`, `provider`, `operation`, `from`, `to`, `days`.
+Breakdown also accepts `orderBy=cost|tokens`.
+
+## Budget alerts & webhooks
+
+Register a webhook channel and TokenLens will POST a JSON alert the first time
+each budget crosses a threshold in a period — **warning** when projected spend
+reaches 85% of the limit (`TOKENLENS_ALERT_WARN_AT`), **critical** when actual
+spend passes 100%. Each (budget, severity, period) fires exactly once,
+enforced by a database unique constraint, so the evaluator is safe to run on
+an interval and across restarts.
+
+```bash
+curl -X POST http://localhost:8787/api/v1/alerts/channels \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://ops.example.com/hooks/tokenlens","secret":"shared-secret"}'
+```
+
+Payload:
+
+```json
+{
+  "type": "budget.threshold",
+  "severity": "warning",
+  "project": "rag-search",
+  "period": "monthly",
+  "periodStart": "2026-07-01T00:00:00.000Z",
+  "spendUsd": 40.81, "limitUsd": 47, "projectedUsd": 73.25,
+  "utilization": 0.87, "projectedUtilization": 1.56,
+  "firedAt": "2026-07-18T06:32:44.709Z"
+}
+```
+
+When a channel has a `secret`, the request carries
+`x-tokenlens-signature: sha256=<hex>` — an HMAC-SHA256 of the raw body.
+Verify it by recomputing the HMAC over the exact bytes received.
 
 ## The optimization engine
 
