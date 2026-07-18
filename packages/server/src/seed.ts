@@ -4,9 +4,10 @@
  * repeated uncached prompts, a premium model doing short-completion work,
  * an operation with bloated prompts, latency outliers, and a tight budget.
  *
- * Usage: npm run seed [-- --db path/to.db]
+ * Usage: npm run seed [-- --db path/or/postgres/url]
  */
-import { insertEvent, openDb } from "./db.js";
+import { insertEvent } from "./db.js";
+import { openStorage } from "./storage.js";
 import { PricingCatalog } from "./pricing.js";
 
 function mulberry32(seed: number) {
@@ -24,13 +25,14 @@ const randInt = (min: number, max: number) => Math.floor(rand() * (max - min + 1
 const pick = <T>(arr: T[]): T => arr[Math.floor(rand() * arr.length)];
 
 const dbArgIdx = process.argv.indexOf("--db");
-const dbPath = dbArgIdx > -1 ? process.argv[dbArgIdx + 1] : (process.env.TOKENLENS_DB ?? "tokenlens.db");
-const db = openDb(dbPath);
-const pricing = new PricingCatalog(db);
+const target = dbArgIdx > -1 ? process.argv[dbArgIdx + 1] : undefined;
+const db = await openStorage(target);
+const pricing = await new PricingCatalog(db).load();
 
-const existing = db.prepare("SELECT COUNT(*) AS n FROM events").get() as unknown as { n: number };
-if (existing.n > 0) {
-  console.log(`Database already has ${existing.n} events — skipping seed. Delete ${dbPath} to reseed.`);
+const existing = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM events");
+if ((existing?.n ?? 0) > 0) {
+  console.log(`Database already has ${existing!.n} events — skipping seed. Clear it to reseed.`);
+  await db.close();
   process.exit(0);
 }
 
@@ -108,71 +110,73 @@ const profiles: Profile[] = [
 const repeatedHashes = ["rag-sys-a1b2c3", "rag-sys-d4e5f6", "rag-sys-778899"];
 
 let inserted = 0;
-db.exec("BEGIN");
-for (let day = DAYS - 1; day >= 0; day--) {
-  const dayStart = now - day * 86_400_000;
-  // Mild weekly rhythm: weekends ~60% of weekday volume.
-  const weekday = new Date(dayStart).getUTCDay();
-  const volumeFactor = weekday === 0 || weekday === 6 ? 0.6 : 1;
+await db.withTransaction(async () => {
+  for (let day = DAYS - 1; day >= 0; day--) {
+    const dayStart = now - day * 86_400_000;
+    // Mild weekly rhythm: weekends ~60% of weekday volume.
+    const weekday = new Date(dayStart).getUTCDay();
+    const volumeFactor = weekday === 0 || weekday === 6 ? 0.6 : 1;
 
-  for (const p of profiles) {
-    const calls = Math.round(randInt(...p.callsPerDay) * volumeFactor);
-    for (let i = 0; i < calls; i++) {
-      const ts = new Date(dayStart + randInt(0, 86_399_000)).toISOString();
-      let promptTokens = randInt(...p.promptTokens);
-      let cacheReadTokens = 0;
-      let cacheWriteTokens = 0;
-      let promptHash = "";
+    for (const p of profiles) {
+      const calls = Math.round(randInt(...p.callsPerDay) * volumeFactor);
+      for (let i = 0; i < calls; i++) {
+        const ts = new Date(dayStart + randInt(0, 86_399_000)).toISOString();
+        let promptTokens = randInt(...p.promptTokens);
+        let cacheReadTokens = 0;
+        let cacheWriteTokens = 0;
+        let promptHash = "";
 
-      if (p.repeatedPromptRate && rand() < p.repeatedPromptRate) {
-        promptHash = pick(repeatedHashes);
-        promptTokens = 9000 + randInt(-200, 200); // near-identical repeated prompt
-      } else if (p.cacheHitRate && rand() < p.cacheHitRate) {
-        cacheReadTokens = Math.round(promptTokens * (0.5 + rand() * 0.4));
-        promptTokens -= cacheReadTokens;
-        if (rand() < 0.15) cacheWriteTokens = randInt(500, 2000);
+        if (p.repeatedPromptRate && rand() < p.repeatedPromptRate) {
+          promptHash = pick(repeatedHashes);
+          promptTokens = 9000 + randInt(-200, 200); // near-identical repeated prompt
+        } else if (p.cacheHitRate && rand() < p.cacheHitRate) {
+          cacheReadTokens = Math.round(promptTokens * (0.5 + rand() * 0.4));
+          promptTokens -= cacheReadTokens;
+          if (rand() < 0.15) cacheWriteTokens = randInt(500, 2000);
+        }
+
+        const completionTokens = randInt(...p.completionTokens);
+        let latencyMs = randInt(...p.latencyMs);
+        if (p.latencyOutlierRate && rand() < p.latencyOutlierRate) {
+          latencyMs = randInt(15_000, 45_000);
+        }
+
+        await insertEvent(db, {
+          ts,
+          project: p.project,
+          provider: p.provider,
+          model: p.model,
+          operation: p.operation,
+          userId: pick(users),
+          promptTokens,
+          completionTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          latencyMs,
+          promptHash,
+          costUsd: pricing.cost(p.model, { promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens }),
+        });
+        inserted++;
       }
-
-      const completionTokens = randInt(...p.completionTokens);
-      let latencyMs = randInt(...p.latencyMs);
-      if (p.latencyOutlierRate && rand() < p.latencyOutlierRate) {
-        latencyMs = randInt(15_000, 45_000);
-      }
-
-      insertEvent(db, {
-        ts,
-        project: p.project,
-        provider: p.provider,
-        model: p.model,
-        operation: p.operation,
-        userId: pick(users),
-        promptTokens,
-        completionTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        latencyMs,
-        promptHash,
-        costUsd: pricing.cost(p.model, { promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens }),
-      });
-      inserted++;
     }
   }
-}
-db.exec("COMMIT");
+});
 
-// A monthly budget sized so current spend projects past 85% -> budget-risk rec.
-const monthSpend = db
-  .prepare("SELECT SUM(cost_usd) AS c FROM events WHERE project = 'rag-search' AND ts >= ?")
-  .get(new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString()) as unknown as {
-  c: number | null;
-};
-db.prepare(
-  `INSERT INTO budgets (project, period, limit_usd, created_at) VALUES (?, ?, ?, ?)
-   ON CONFLICT(project, period) DO UPDATE SET limit_usd = excluded.limit_usd`,
-).run("rag-search", "monthly", Math.max(Math.round((monthSpend.c ?? 10) * 1.1), 5), new Date().toISOString());
-db.prepare(
-  `INSERT INTO budgets (project, period, limit_usd, created_at) VALUES (?, ?, ?, ?)
-   ON CONFLICT(project, period) DO UPDATE SET limit_usd = excluded.limit_usd`,
-).run("chat-app", "monthly", 2000, new Date().toISOString());
+// A monthly budget sized so current spend projects past 85% -> budget-risk rec + warning alert.
+const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+const monthSpend = await db.get<{ c: number | null }>(
+  "SELECT SUM(cost_usd) AS c FROM events WHERE project = 'rag-search' AND ts >= ?",
+  [monthStart],
+);
+const upsertBudget = `INSERT INTO budgets (project, period, limit_usd, created_at) VALUES (?, ?, ?, ?)
+   ON CONFLICT (project, period) DO UPDATE SET limit_usd = EXCLUDED.limit_usd`;
+await db.run(upsertBudget, [
+  "rag-search",
+  "monthly",
+  Math.max(Math.round((monthSpend?.c ?? 10) * 1.1), 5),
+  new Date().toISOString(),
+]);
+await db.run(upsertBudget, ["chat-app", "monthly", 2000, new Date().toISOString()]);
 
-console.log(`Seeded ${inserted} events over ${DAYS} days into ${dbPath} (+2 budgets).`);
+console.log(`Seeded ${inserted} events over ${DAYS} days into ${db.dialect} backend (+2 budgets).`);
+await db.close();

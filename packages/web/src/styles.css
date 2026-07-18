@@ -11,6 +11,9 @@
   --baseline: #c3c2b7;
   --border: rgba(11, 11, 11, 0.1);
   --series-1: #2a78d6;
+  --series-2: #008300;
+  --series-3: #e87ba4;
+  --series-4: #eda100;
   --series-1-track: #cde2fb;
   --status-good: #0ca30c;
   --status-warning: #fab219;
@@ -32,6 +35,9 @@
     --baseline: #383835;
     --border: rgba(255, 255, 255, 0.1);
     --series-1: #3987e5;
+    --series-2: #008300;
+    --series-3: #d55181;
+    --series-4: #c98500;
     --series-1-track: #104281;
     --delta-good: #0ca30c;
   }
@@ -417,6 +423,86 @@ body {
   margin-top: 4px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* Legend (rect swatches beside text-token labels) */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+/* Where tokens go */
+.wtg-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.wtg-controls .legend {
+  margin-top: 0;
+}
+
+.wtg-table td.strong {
+  font-weight: 650;
+}
+
+.tooltip .t-total {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--grid);
+}
+
+/* Recent alerts under budgets */
+.recent-alerts {
+  margin-top: 14px;
+  border-top: 1px solid var(--grid);
+  padding-top: 10px;
+}
+
+.recent-alerts .ra-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+
+.recent-alerts .ra-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+.recent-alerts .ra-text {
+  color: var(--text-secondary);
+  flex: 1;
+}
+
+.recent-alerts .ra-time {
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .empty {

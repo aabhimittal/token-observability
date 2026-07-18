@@ -1,5 +1,27 @@
-import type { BudgetStatus } from "../types";
+import type { AlertHistoryRow, BudgetStatus } from "../types";
 import { pct, usd } from "../format";
+
+export function RecentAlerts({ alerts }: { alerts: AlertHistoryRow[] }) {
+  if (alerts.length === 0) return null;
+  return (
+    <div className="recent-alerts">
+      <div className="ra-title">Recent alerts</div>
+      {alerts.map((a) => (
+        <div className="ra-row" key={a.id}>
+          <span className={`badge ${a.severity}`}>
+            <span aria-hidden="true">{a.severity === "critical" ? "⛔" : "⚠"}</span>
+            {a.severity === "critical" ? "Critical" : "Warning"}
+          </span>
+          <span className="ra-text">
+            {a.project} {a.period} budget — {usd(a.spendUsd)} of {usd(a.limitUsd)}
+            {a.delivered ? " · webhook sent" : ""}
+          </span>
+          <span className="ra-time">{new Date(a.createdAt).toLocaleDateString()}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function BudgetsPanel({ budgets }: { budgets: BudgetStatus[] }) {
   if (budgets.length === 0) {

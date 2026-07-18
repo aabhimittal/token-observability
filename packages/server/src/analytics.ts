@@ -1,4 +1,4 @@
-import type { Db } from "./db.js";
+import type { SqlDriver } from "./storage.js";
 
 export interface Filters {
   project?: string;
@@ -65,22 +65,21 @@ interface RawTotals {
   avg_latency: number | null;
 }
 
-function totals(db: Db, f: Filters): SummaryTotals {
+async function totals(db: SqlDriver, f: Filters): Promise<SummaryTotals> {
   const { sql, params } = whereClause(f);
-  const row = db
-    .prepare(
-      `SELECT
-         COUNT(*) AS events,
-         SUM(prompt_tokens) AS prompt_tokens,
-         SUM(completion_tokens) AS completion_tokens,
-         SUM(cache_read_tokens) AS cache_read_tokens,
-         SUM(cache_write_tokens) AS cache_write_tokens,
-         SUM(total_tokens) AS total_tokens,
-         SUM(cost_usd) AS cost_usd,
-         AVG(latency_ms) AS avg_latency
-       FROM events ${sql}`,
-    )
-    .get(...params) as unknown as RawTotals;
+  const row = (await db.get<RawTotals>(
+    `SELECT
+       COUNT(*) AS events,
+       SUM(prompt_tokens) AS prompt_tokens,
+       SUM(completion_tokens) AS completion_tokens,
+       SUM(cache_read_tokens) AS cache_read_tokens,
+       SUM(cache_write_tokens) AS cache_write_tokens,
+       SUM(total_tokens) AS total_tokens,
+       SUM(cost_usd) AS cost_usd,
+       AVG(latency_ms) AS avg_latency
+     FROM events ${sql}`,
+    params,
+  ))!;
   const prompt = row.prompt_tokens ?? 0;
   const cacheRead = row.cache_read_tokens ?? 0;
   const inputTotal = prompt + cacheRead;
@@ -103,15 +102,15 @@ export interface Summary {
   previous: SummaryTotals | null;
 }
 
-export function summary(db: Db, f: Filters): Summary {
-  const current = totals(db, f);
+export async function summary(db: SqlDriver, f: Filters): Promise<Summary> {
+  const current = await totals(db, f);
   let previous: SummaryTotals | null = null;
   if (f.from && f.to) {
     const from = new Date(f.from).getTime();
     const to = new Date(f.to).getTime();
     const len = to - from;
     if (len > 0) {
-      previous = totals(db, {
+      previous = await totals(db, {
         ...f,
         from: new Date(from - len).toISOString(),
         to: new Date(from).toISOString(),
@@ -126,39 +125,52 @@ export interface TimeseriesPoint {
   events: number;
   promptTokens: number;
   completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   totalTokens: number;
   costUsd: number;
 }
 
-export function timeseries(db: Db, f: Filters, interval: "hour" | "day" = "day"): TimeseriesPoint[] {
+export async function timeseries(
+  db: SqlDriver,
+  f: Filters,
+  interval: "hour" | "day" = "day",
+): Promise<TimeseriesPoint[]> {
   const { sql, params } = whereClause(f);
-  const fmt = interval === "hour" ? "%Y-%m-%dT%H:00:00Z" : "%Y-%m-%d";
-  const rows = db
-    .prepare(
-      `SELECT
-         strftime('${fmt}', ts) AS bucket,
-         COUNT(*) AS events,
-         SUM(prompt_tokens) AS prompt_tokens,
-         SUM(completion_tokens) AS completion_tokens,
-         SUM(total_tokens) AS total_tokens,
-         SUM(cost_usd) AS cost_usd
-       FROM events ${sql}
-       GROUP BY bucket
-       ORDER BY bucket`,
-    )
-    .all(...params) as unknown as Array<{
+  // ISO-8601 TEXT timestamps make bucketing a dialect-neutral substring.
+  const bucketExpr =
+    interval === "hour" ? "substr(ts, 1, 13) || ':00:00Z'" : "substr(ts, 1, 10)";
+  const rows = await db.all<{
     bucket: string;
     events: number;
     prompt_tokens: number;
     completion_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
     total_tokens: number;
     cost_usd: number;
-  }>;
+  }>(
+    `SELECT
+       ${bucketExpr} AS bucket,
+       COUNT(*) AS events,
+       SUM(prompt_tokens) AS prompt_tokens,
+       SUM(completion_tokens) AS completion_tokens,
+       SUM(cache_read_tokens) AS cache_read_tokens,
+       SUM(cache_write_tokens) AS cache_write_tokens,
+       SUM(total_tokens) AS total_tokens,
+       SUM(cost_usd) AS cost_usd
+     FROM events ${sql}
+     GROUP BY ${bucketExpr}
+     ORDER BY bucket`,
+    params,
+  );
   return rows.map((r) => ({
     bucket: r.bucket,
     events: r.events,
     promptTokens: r.prompt_tokens,
     completionTokens: r.completion_tokens,
+    cacheReadTokens: r.cache_read_tokens,
+    cacheWriteTokens: r.cache_write_tokens,
     totalTokens: r.total_tokens,
     costUsd: r.cost_usd,
   }));
@@ -172,44 +184,57 @@ export interface BreakdownRow {
   events: number;
   promptTokens: number;
   completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   totalTokens: number;
   costUsd: number;
   avgLatencyMs: number | null;
 }
 
-export function breakdown(db: Db, f: Filters, by: BreakdownDimension): BreakdownRow[] {
+export async function breakdown(
+  db: SqlDriver,
+  f: Filters,
+  by: BreakdownDimension,
+  orderBy: "cost" | "tokens" = "cost",
+): Promise<BreakdownRow[]> {
   if (!BREAKDOWN_DIMENSIONS.includes(by)) {
     throw new Error(`invalid breakdown dimension: ${by}`);
   }
   const { sql, params } = whereClause(f);
-  const rows = db
-    .prepare(
-      `SELECT
-         ${by} AS key,
-         COUNT(*) AS events,
-         SUM(prompt_tokens) AS prompt_tokens,
-         SUM(completion_tokens) AS completion_tokens,
-         SUM(total_tokens) AS total_tokens,
-         SUM(cost_usd) AS cost_usd,
-         AVG(latency_ms) AS avg_latency
-       FROM events ${sql}
-       GROUP BY ${by}
-       ORDER BY cost_usd DESC`,
-    )
-    .all(...params) as unknown as Array<{
+  const orderExpr = orderBy === "tokens" ? "SUM(total_tokens)" : "SUM(cost_usd)";
+  const rows = await db.all<{
     key: string;
     events: number;
     prompt_tokens: number;
     completion_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
     total_tokens: number;
     cost_usd: number;
     avg_latency: number | null;
-  }>;
+  }>(
+    `SELECT
+       ${by} AS key,
+       COUNT(*) AS events,
+       SUM(prompt_tokens) AS prompt_tokens,
+       SUM(completion_tokens) AS completion_tokens,
+       SUM(cache_read_tokens) AS cache_read_tokens,
+       SUM(cache_write_tokens) AS cache_write_tokens,
+       SUM(total_tokens) AS total_tokens,
+       SUM(cost_usd) AS cost_usd,
+       AVG(latency_ms) AS avg_latency
+     FROM events ${sql}
+     GROUP BY ${by}
+     ORDER BY ${orderExpr} DESC`,
+    params,
+  );
   return rows.map((r) => ({
     key: r.key,
     events: r.events,
     promptTokens: r.prompt_tokens,
     completionTokens: r.completion_tokens,
+    cacheReadTokens: r.cache_read_tokens,
+    cacheWriteTokens: r.cache_write_tokens,
     totalTokens: r.total_tokens,
     costUsd: r.cost_usd,
     avgLatencyMs: r.avg_latency,

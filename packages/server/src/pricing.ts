@@ -1,4 +1,4 @@
-import type { Db } from "./db.js";
+import type { SqlDriver } from "./storage.js";
 
 export interface ModelPricing {
   /** USD per 1M input (prompt) tokens */
@@ -35,26 +35,29 @@ const CACHE_WRITE_FACTOR = 1.25;
 export class PricingCatalog {
   private overrides = new Map<string, ModelPricing>();
 
-  constructor(private db?: Db) {
-    if (db) {
-      const rows = db
-        .prepare("SELECT model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok FROM pricing_overrides")
-        .all() as Array<{
-        model: string;
-        input_per_mtok: number;
-        output_per_mtok: number;
-        cache_read_per_mtok: number | null;
-        cache_write_per_mtok: number | null;
-      }>;
-      for (const r of rows) {
-        this.overrides.set(r.model, {
-          inputPerMTok: r.input_per_mtok,
-          outputPerMTok: r.output_per_mtok,
-          cacheReadPerMTok: r.cache_read_per_mtok ?? undefined,
-          cacheWritePerMTok: r.cache_write_per_mtok ?? undefined,
-        });
-      }
+  constructor(private db?: SqlDriver) {}
+
+  /** Load persisted overrides from the database. Call once at startup. */
+  async load(): Promise<this> {
+    if (!this.db) return this;
+    const rows = await this.db.all<{
+      model: string;
+      input_per_mtok: number;
+      output_per_mtok: number;
+      cache_read_per_mtok: number | null;
+      cache_write_per_mtok: number | null;
+    }>(
+      "SELECT model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok FROM pricing_overrides",
+    );
+    for (const r of rows) {
+      this.overrides.set(r.model, {
+        inputPerMTok: r.input_per_mtok,
+        outputPerMTok: r.output_per_mtok,
+        cacheReadPerMTok: r.cache_read_per_mtok ?? undefined,
+        cacheWritePerMTok: r.cache_write_per_mtok ?? undefined,
+      });
     }
+    return this;
   }
 
   get(model: string): ModelPricing {
@@ -65,19 +68,24 @@ export class PricingCatalog {
     return this.overrides.has(model) || model in BUILTIN_PRICING;
   }
 
-  set(model: string, pricing: ModelPricing): void {
+  async set(model: string, pricing: ModelPricing): Promise<void> {
     this.overrides.set(model, pricing);
-    this.db
-      ?.prepare(
-        `INSERT INTO pricing_overrides (model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(model) DO UPDATE SET
-           input_per_mtok = excluded.input_per_mtok,
-           output_per_mtok = excluded.output_per_mtok,
-           cache_read_per_mtok = excluded.cache_read_per_mtok,
-           cache_write_per_mtok = excluded.cache_write_per_mtok`,
-      )
-      .run(model, pricing.inputPerMTok, pricing.outputPerMTok, pricing.cacheReadPerMTok ?? null, pricing.cacheWritePerMTok ?? null);
+    await this.db?.run(
+      `INSERT INTO pricing_overrides (model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (model) DO UPDATE SET
+         input_per_mtok = EXCLUDED.input_per_mtok,
+         output_per_mtok = EXCLUDED.output_per_mtok,
+         cache_read_per_mtok = EXCLUDED.cache_read_per_mtok,
+         cache_write_per_mtok = EXCLUDED.cache_write_per_mtok`,
+      [
+        model,
+        pricing.inputPerMTok,
+        pricing.outputPerMTok,
+        pricing.cacheReadPerMTok ?? null,
+        pricing.cacheWritePerMTok ?? null,
+      ],
+    );
   }
 
   list(): Record<string, ModelPricing> {

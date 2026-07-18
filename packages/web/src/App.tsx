@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { api, type QueryFilters } from "./api";
-import type { BreakdownRow, BudgetStatus, Recommendation, Summary, TimeseriesPoint } from "./types";
+import type {
+  AlertHistoryRow,
+  BreakdownRow,
+  BudgetStatus,
+  Recommendation,
+  Summary,
+  TimeseriesPoint,
+} from "./types";
 import { StatTile } from "./components/StatTile";
 import { TimeSeriesChart } from "./components/TimeSeriesChart";
 import { BreakdownTable } from "./components/BreakdownTable";
 import { RecommendationsPanel } from "./components/RecommendationsPanel";
-import { BudgetsPanel } from "./components/BudgetsPanel";
+import { BudgetsPanel, RecentAlerts } from "./components/BudgetsPanel";
+import { TokenCompositionChart } from "./components/TokenCompositionChart";
+import { WhereTokensGo, type TokenDimension } from "./components/WhereTokensGo";
 import { compact, ms, pct, usd } from "./format";
 
 const RANGES = [
@@ -18,13 +27,16 @@ interface Data {
   summary: Summary;
   points: TimeseriesPoint[];
   models: BreakdownRow[];
+  tokensBy: BreakdownRow[];
   recommendations: Recommendation[];
   budgets: BudgetStatus[];
+  alerts: AlertHistoryRow[];
 }
 
 export default function App() {
   const [days, setDays] = useState(30);
   const [project, setProject] = useState<string>("");
+  const [tokenDim, setTokenDim] = useState<TokenDimension>("project");
   const [projects, setProjects] = useState<string[]>([]);
   const [data, setData] = useState<Data | null>(null);
   const [loading, setLoading] = useState(true);
@@ -42,17 +54,21 @@ export default function App() {
       api.summary(f),
       api.timeseries(f),
       api.breakdown(f, "model"),
+      api.breakdown(f, tokenDim, "tokens"),
       api.recommendations(f),
       api.budgets(),
+      api.alertHistory().catch(() => ({ alerts: [] as AlertHistoryRow[] })),
     ])
-      .then(([summary, ts, bd, recs, budgets]) => {
+      .then(([summary, ts, bd, tokensBy, recs, budgets, alerts]) => {
         if (cancelled) return;
         setData({
           summary,
           points: ts.points,
           models: bd.rows,
+          tokensBy: tokensBy.rows,
           recommendations: recs.recommendations,
           budgets: budgets.budgets,
+          alerts: alerts.alerts,
         });
         setError(null);
       })
@@ -65,7 +81,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [days, project]);
+  }, [days, project, tokenDim]);
 
   const s = data?.summary.current;
   const prev = data?.summary.previous;
@@ -147,14 +163,14 @@ export default function App() {
             />
           </div>
           <div className="card">
-            <h2>Tokens per day</h2>
-            <TimeSeriesChart
-              points={data?.points ?? []}
-              value={(p) => p.totalTokens}
-              formatValue={compact}
-              seriesName="Tokens"
-            />
+            <h2>Token composition per day</h2>
+            <TokenCompositionChart points={data?.points ?? []} />
           </div>
+        </div>
+
+        <div className="card" style={{ marginBottom: 16 }}>
+          <h2>Where tokens go</h2>
+          <WhereTokensGo rows={data?.tokensBy ?? []} dimension={tokenDim} onDimensionChange={setTokenDim} />
         </div>
 
         <div className="grid-two">
@@ -165,6 +181,7 @@ export default function App() {
           <div className="card">
             <h2>Budgets</h2>
             <BudgetsPanel budgets={data?.budgets ?? []} />
+            <RecentAlerts alerts={data?.alerts ?? []} />
           </div>
         </div>
 
