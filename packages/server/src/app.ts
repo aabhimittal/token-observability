@@ -12,7 +12,19 @@ import {
 } from "./analytics.js";
 import { PricingCatalog } from "./pricing.js";
 import { budgetStatus, recommendations } from "./recommendations.js";
-import { addChannel, alertHistory, checkBudgetAlerts, listChannels, removeChannel } from "./alerts.js";
+import { detectAnomalies } from "./anomalies.js";
+import { runRollup, rollupState } from "./rollups.js";
+import { renderMetrics, metrics } from "./metrics.js";
+import {
+  addChannel,
+  alertHistory,
+  checkBudgetAlerts,
+  listChannels,
+  removeChannel,
+} from "./alerts.js";
+
+/** Upper bound on a single ingest batch; also the JSON body cap below. */
+export const MAX_BATCH_EVENTS = 1000;
 
 const eventSchema = z.object({
   ts: z.string().datetime({ offset: true }).optional(),
@@ -21,34 +33,48 @@ const eventSchema = z.object({
   model: z.string().min(1).max(200),
   operation: z.string().max(200).optional(),
   userId: z.string().max(200).optional(),
-  promptTokens: z.number().int().nonnegative(),
-  completionTokens: z.number().int().nonnegative(),
-  cacheReadTokens: z.number().int().nonnegative().optional(),
-  cacheWriteTokens: z.number().int().nonnegative().optional(),
-  latencyMs: z.number().nonnegative().optional(),
-  costUsd: z.number().nonnegative().optional(),
+  // Token counts are bounded well above any real context window but far
+  // below 2^53, so sums stay exact in IEEE-754 doubles.
+  promptTokens: z.number().int().nonnegative().max(1e12),
+  completionTokens: z.number().int().nonnegative().max(1e12),
+  cacheReadTokens: z.number().int().nonnegative().max(1e12).optional(),
+  cacheWriteTokens: z.number().int().nonnegative().max(1e12).optional(),
+  latencyMs: z.number().nonnegative().finite().max(864e5).optional(),
+  costUsd: z.number().nonnegative().finite().max(1e9).optional(),
   promptHash: z.string().max(200).optional(),
+  dedupeKey: z.string().min(1).max(200).optional(),
   metadata: z.record(z.unknown()).optional(),
 });
 
-const ingestSchema = z.union([eventSchema, z.object({ events: z.array(eventSchema).min(1).max(1000) })]);
+const ingestSchema = z.union([
+  eventSchema,
+  z.object({ events: z.array(eventSchema).min(1).max(MAX_BATCH_EVENTS) }),
+]);
 
 const budgetSchema = z.object({
   project: z.string().min(1).max(200),
   period: z.enum(["daily", "monthly"]),
-  limitUsd: z.number().positive(),
+  limitUsd: z.number().positive().finite().max(1e9),
 });
 
 const pricingSchema = z.object({
-  inputPerMTok: z.number().nonnegative(),
-  outputPerMTok: z.number().nonnegative(),
-  cacheReadPerMTok: z.number().nonnegative().optional(),
-  cacheWritePerMTok: z.number().nonnegative().optional(),
+  inputPerMTok: z.number().nonnegative().finite().max(1e6),
+  outputPerMTok: z.number().nonnegative().finite().max(1e6),
+  cacheReadPerMTok: z.number().nonnegative().finite().max(1e6).optional(),
+  cacheWritePerMTok: z.number().nonnegative().finite().max(1e6).optional(),
 });
 
 const channelSchema = z.object({
   url: z.string().url().max(2000),
   secret: z.string().min(8).max(200).optional(),
+  minSeverity: z.enum(["warning", "critical"]).optional(),
+  projectFilter: z.string().max(200).optional(),
+  format: z.enum(["json", "slack"]).optional(),
+});
+
+const rollupSchema = z.object({
+  retentionDays: z.number().int().min(0).max(3650).optional(),
+  lookbackDays: z.number().int().min(0).max(365).optional(),
 });
 
 function parseFilters(req: Request): Filters {
@@ -89,37 +115,63 @@ export interface AppOptions {
 
 export function createApp({ db, pricing, apiKey }: AppOptions): Express {
   const app = express();
-  app.use(express.json({ limit: "5mb" }));
+  app.use(express.json({ limit: "8mb" }));
+
+  const requireKey: RequestHandler = (req, res, next) => {
+    if (!apiKey) return next();
+    const provided = req.header("x-api-key") ?? req.header("authorization")?.replace(/^Bearer /, "");
+    if (provided !== apiKey) {
+      res.status(401).json({ error: "invalid or missing API key" });
+      return;
+    }
+    next();
+  };
+
+  // Prometheus scrape target. Mounted outside /api/v1 by convention, but
+  // behind the same key so usage data is not public by default.
+  app.get(
+    "/metrics",
+    requireKey,
+    h(async (_req, res) => {
+      res.type("text/plain; version=0.0.4; charset=utf-8").send(await renderMetrics(db));
+    }),
+  );
 
   const api = express.Router();
 
-  if (apiKey) {
-    api.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.path === "/health") return next();
-      const provided = req.header("x-api-key") ?? req.header("authorization")?.replace(/^Bearer /, "");
-      if (provided !== apiKey) {
-        res.status(401).json({ error: "invalid or missing API key" });
-        return;
-      }
-      next();
-    });
-  }
-
-  api.get("/health", (_req, res) => {
-    res.json({ status: "ok", service: "tokenlens", backend: db.dialect, time: new Date().toISOString() });
+  api.use((req, res, next) => {
+    if (req.path === "/health") return next();
+    requireKey(req, res, next);
   });
+
+  api.get(
+    "/health",
+    h(async (_req, res) => {
+      const state = await rollupState(db);
+      res.json({
+        status: "ok",
+        service: "tokenlens",
+        backend: db.dialect,
+        rolledThrough: state.rolledThrough || null,
+        rawPrunedBefore: state.rawPrunedBefore || null,
+        time: new Date().toISOString(),
+      });
+    }),
+  );
 
   api.post(
     "/events",
     h(async (req, res) => {
       const parsed = ingestSchema.safeParse(req.body);
       if (!parsed.success) {
+        metrics.eventsRejected.inc();
         res.status(400).json({ error: "invalid event payload", details: parsed.error.flatten() });
         return;
       }
       const events = "events" in parsed.data ? parsed.data.events : [parsed.data];
-      const ids = await db.withTransaction(async () => {
-        const inserted: number[] = [];
+      const result = await db.withTransaction(async () => {
+        const ids: number[] = [];
+        let duplicates = 0;
         for (const e of events) {
           const costUsd =
             e.costUsd ??
@@ -129,11 +181,21 @@ export function createApp({ db, pricing, apiKey }: AppOptions): Express {
               cacheReadTokens: e.cacheReadTokens,
               cacheWriteTokens: e.cacheWriteTokens,
             });
-          inserted.push(await insertEvent(db, { ...e, costUsd }));
+          const id = await insertEvent(db, { ...e, costUsd });
+          if (id == null) duplicates++;
+          else ids.push(id);
         }
-        return inserted;
+        return { ids, duplicates };
       });
-      res.status(201).json({ inserted: ids.length, ids });
+      metrics.eventsIngested.inc(result.ids.length);
+      metrics.eventsDuplicate.inc(result.duplicates);
+      // 201 even when everything was a duplicate: the caller's events are
+      // recorded, which is what an idempotent retry needs to hear.
+      res.status(201).json({
+        inserted: result.ids.length,
+        duplicates: result.duplicates,
+        ids: result.ids,
+      });
     }),
   );
 
@@ -182,6 +244,24 @@ export function createApp({ db, pricing, apiKey }: AppOptions): Express {
     "/recommendations",
     h(async (req, res) => {
       res.json({ recommendations: await recommendations(db, pricing, parseFilters(req)) });
+    }),
+  );
+
+  api.get(
+    "/anomalies",
+    h(async (req, res) => {
+      const by = (req.query.by as BreakdownDimension) || "model";
+      if (!BREAKDOWN_DIMENSIONS.includes(by)) {
+        res.status(400).json({ error: `by must be one of ${BREAKDOWN_DIMENSIONS.join(", ")}` });
+        return;
+      }
+      const threshold = Number(req.query.threshold);
+      res.json({
+        anomalies: await detectAnomalies(db, parseFilters(req), {
+          by,
+          ...(Number.isFinite(threshold) && threshold > 0 ? { threshold } : {}),
+        }),
+      });
     }),
   );
 
@@ -260,8 +340,15 @@ export function createApp({ db, pricing, apiKey }: AppOptions): Express {
         res.status(400).json({ error: "invalid channel payload", details: parsed.error.flatten() });
         return;
       }
-      const id = await addChannel(db, parsed.data.url, parsed.data.secret);
-      res.status(201).json({ id, url: parsed.data.url, hasSecret: parsed.data.secret != null });
+      const id = await addChannel(db, parsed.data);
+      res.status(201).json({
+        id,
+        url: parsed.data.url,
+        hasSecret: parsed.data.secret != null,
+        minSeverity: parsed.data.minSeverity ?? "warning",
+        projectFilter: parsed.data.projectFilter ?? "",
+        format: parsed.data.format ?? "json",
+      });
     }),
   );
 
@@ -288,14 +375,43 @@ export function createApp({ db, pricing, apiKey }: AppOptions): Express {
   api.post(
     "/alerts/check",
     h(async (_req, res) => {
-      const fired = await checkBudgetAlerts(db);
-      res.json({ fired });
+      res.json({ fired: await checkBudgetAlerts(db) });
+    }),
+  );
+
+  // ---- Maintenance ----
+
+  api.get(
+    "/maintenance/rollup",
+    h(async (_req, res) => {
+      res.json(await rollupState(db));
+    }),
+  );
+
+  api.post(
+    "/maintenance/rollup",
+    h(async (req, res) => {
+      const parsed = rollupSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: "invalid rollup payload", details: parsed.error.flatten() });
+        return;
+      }
+      res.json(await runRollup(db, parsed.data));
     }),
   );
 
   app.use("/api/v1", api);
 
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: Error & { type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    // Oversized or malformed bodies are the caller's problem, not a 500.
+    if (err.type === "entity.too.large") {
+      res.status(413).json({ error: "payload too large" });
+      return;
+    }
+    if (err.type === "entity.parse.failed") {
+      res.status(400).json({ error: "malformed JSON body" });
+      return;
+    }
     console.error(err);
     res.status(500).json({ error: "internal server error" });
   });

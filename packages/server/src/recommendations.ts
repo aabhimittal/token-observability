@@ -1,5 +1,7 @@
 import { greatest2, type SqlDriver } from "./storage.js";
-import type { Filters } from "./analytics.js";
+import { dailyCostByKey, type Filters } from "./analytics.js";
+import { detectAnomalies, type AnomalyOptions } from "./anomalies.js";
+import { ewmaBurnRate, forecastBudget, type Forecast } from "./forecast.js";
 import { PricingCatalog, round6 } from "./pricing.js";
 
 export type Severity = "info" | "warning" | "critical";
@@ -11,7 +13,8 @@ export interface Recommendation {
     | "model-rightsizing"
     | "prompt-bloat"
     | "budget-risk"
-    | "latency-outlier";
+    | "latency-outlier"
+    | "cost-anomaly";
   severity: Severity;
   title: string;
   description: string;
@@ -238,7 +241,15 @@ export interface BudgetStatusRow {
   projectedUtilization: number;
   /** ISO start of the current budget period */
   periodStart: string;
+  /** burn-rate projection: when this budget runs out at the current pace */
+  forecast: Forecast;
 }
+
+/**
+ * Below this much elapsed time, scaling spend to the full period produces
+ * nonsense — $2 spent one minute past midnight is not a $86,000 month.
+ */
+const MIN_ELAPSED_MS = 3_600_000;
 
 /** Projected spend vs configured budgets. */
 export async function budgetStatus(db: SqlDriver, now: Date = new Date()): Promise<BudgetStatusRow[]> {
@@ -251,24 +262,41 @@ export async function budgetStatus(db: SqlDriver, now: Date = new Date()): Promi
   }>("SELECT id, project, period, limit_usd, created_at FROM budgets ORDER BY project");
 
   const out: BudgetStatusRow[] = [];
+  const today = now.toISOString().slice(0, 10);
   for (const b of budgets) {
     let periodStart: Date;
-    let periodLengthMs: number;
+    let periodEnd: Date;
     if (b.period === "daily") {
       periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-      periodLengthMs = 86_400_000;
+      periodEnd = new Date(periodStart.getTime() + 86_400_000);
     } else {
       periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-      const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-      periodLengthMs = periodEnd.getTime() - periodStart.getTime();
+      // Day 1 of the next month handles 28/29/30/31-day months and the
+      // December rollover without any month-length arithmetic.
+      periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
     }
-    const row = await db.get<{ cost: number | null }>(
-      "SELECT SUM(cost_usd) AS cost FROM events WHERE project = ? AND ts >= ? AND ts < ?",
-      [b.project, periodStart.toISOString(), now.toISOString()],
+    const periodLengthMs = periodEnd.getTime() - periodStart.getTime();
+
+    // Rollup-aware, and gives the daily series the burn rate needs.
+    const daily = await dailyCostByKey(
+      db,
+      { project: b.project, from: periodStart.toISOString(), to: now.toISOString() },
+      "project",
     );
-    const spend = row?.cost ?? 0;
-    const elapsed = Math.max(now.getTime() - periodStart.getTime(), 1);
+    const spend = daily.reduce((sum, r) => sum + r.costUsd, 0);
+
+    const elapsed = Math.max(now.getTime() - periodStart.getTime(), MIN_ELAPSED_MS);
     const projected = round6((spend / elapsed) * periodLengthMs);
+
+    // Burn rate over complete days only; today is still filling up.
+    const completeDays = daily.filter((r) => r.day < today).map((r) => r.costUsd);
+    const burnRate =
+      completeDays.length > 0
+        ? ewmaBurnRate({ dailySpend: completeDays })
+        : // Too early in the period for a daily series — fall back to the
+          // rate implied by what has been spent so far.
+          round6((spend / elapsed) * 86_400_000);
+
     out.push({
       id: b.id,
       project: b.project,
@@ -279,6 +307,14 @@ export async function budgetStatus(db: SqlDriver, now: Date = new Date()): Promi
       utilization: round6(spend / b.limit_usd),
       projectedUtilization: round6(projected / b.limit_usd),
       periodStart: periodStart.toISOString(),
+      forecast: forecastBudget({
+        spendUsd: spend,
+        limitUsd: b.limit_usd,
+        burnRateUsdPerDay: burnRate,
+        periodStart,
+        periodEnd,
+        now,
+      }),
     });
   }
   return out;
@@ -291,6 +327,12 @@ async function budgetRisks(db: SqlDriver, w: WindowOpts, now: Date): Promise<Rec
     .filter((s) => s.utilization >= 1 || s.projectedUtilization >= 0.85)
     .map((s) => {
       const over = s.utilization >= 1;
+      const f = s.forecast;
+      const runway =
+        !over && f.exhaustsThisPeriod && f.daysToExhaustion != null
+          ? ` At the current burn rate of $${f.burnRateUsdPerDay.toFixed(2)}/day it runs out in ` +
+            `${f.daysToExhaustion.toFixed(1)} day(s), on ${f.exhaustionDate!.slice(0, 10)}.`
+          : "";
       return {
         id: `budget-${s.id}`,
         type: "budget-risk" as const,
@@ -300,10 +342,42 @@ async function budgetRisks(db: SqlDriver, w: WindowOpts, now: Date): Promise<Rec
           : `${s.project} is projected to reach ${Math.round(s.projectedUtilization * 100)}% of its ${s.period} budget`,
         description:
           `Spend so far: $${s.spendUsd.toFixed(2)} of $${s.limitUsd.toFixed(2)} ` +
-          `(projected $${s.projectedUsd.toFixed(2)} by period end).`,
+          `(projected $${s.projectedUsd.toFixed(2)} by period end).${runway}`,
         data: { ...s },
       };
     });
+}
+
+/** Spend days that deviate sharply from the project's own recent baseline. */
+async function costAnomalies(
+  db: SqlDriver,
+  f: Filters,
+  opts: AnomalyOptions,
+): Promise<Recommendation[]> {
+  const anomalies = await detectAnomalies(db, f, opts);
+  return anomalies.slice(0, 5).map((a) => {
+    const top = a.contributors[0];
+    const driver = top
+      ? ` Largest contributor: ${top.key || "(none)"} at $${top.costUsd.toFixed(2)} ` +
+        `(${Math.round(top.share * 100)}% of the swing).`
+      : "";
+    const magnitude = a.ratio != null ? `${a.ratio.toFixed(1)}x the` : "far above the";
+    return {
+      id: `anomaly-${a.day}`,
+      type: "cost-anomaly" as const,
+      severity: a.severity as Severity,
+      title:
+        a.direction === "spike"
+          ? `Cost spike on ${a.day} — $${a.costUsd.toFixed(2)}, ${magnitude} median day`
+          : `Spend dropped sharply on ${a.day} — $${a.costUsd.toFixed(2)} vs a $${a.baselineUsd.toFixed(2)} median`,
+      description:
+        (a.direction === "spike"
+          ? `Spend was $${a.deltaUsd.toFixed(2)} above the $${a.baselineUsd.toFixed(2)} median day.`
+          : `Spend was $${Math.abs(a.deltaUsd).toFixed(2)} below the $${a.baselineUsd.toFixed(2)} median day, ` +
+            `which usually means an outage or a paused workload rather than a saving.`) + driver,
+      data: { ...a },
+    };
+  });
 }
 
 /** Models whose p95 latency is far above their own median. */
@@ -364,6 +438,7 @@ export async function recommendations(
       modelRightsizing(db, pricing, w),
       promptBloat(db, pricing, w),
       latencyOutliers(db, w),
+      costAnomalies(db, { ...f, from: w.from, to: w.to }, { now }),
     ])
   ).flat();
   return recs.sort(

@@ -38,6 +38,33 @@ export interface BreakdownRow {
   avgLatencyMs: number | null;
 }
 
+export interface AnomalyContributor {
+  key: string;
+  costUsd: number;
+  deltaUsd: number;
+  share: number;
+}
+
+export interface Anomaly {
+  day: string;
+  costUsd: number;
+  baselineUsd: number;
+  deltaUsd: number;
+  ratio: number | null;
+  robustZ: number | null;
+  direction: "spike" | "drop";
+  severity: "warning" | "info";
+  contributors: AnomalyContributor[];
+}
+
+export interface Forecast {
+  burnRateUsdPerDay: number;
+  forecastEndOfPeriodUsd: number;
+  daysToExhaustion: number | null;
+  exhaustionDate: string | null;
+  exhaustsThisPeriod: boolean;
+}
+
 export interface AlertHistoryRow {
   id: number;
   budgetId: number;
@@ -73,4 +100,6 @@ export interface BudgetStatus {
   projectedUsd: number;
   utilization: number;
   projectedUtilization: number;
+  periodStart: string;
+  forecast: Forecast;
 }

@@ -59,6 +59,27 @@ export function BudgetsPanel({ budgets }: { budgets: BudgetStatus[] }) {
             <div className="b-projection">
               {pct(b.utilization)} used · projected {usd(b.projectedUsd)} ({pct(b.projectedUtilization)}) by period end
             </div>
+            <div className="b-runway">
+              {b.forecast.burnRateUsdPerDay > 0 ? (
+                <>
+                  {usd(b.forecast.burnRateUsdPerDay)}/day burn rate
+                  {b.forecast.exhaustsThisPeriod && b.forecast.exhaustionDate ? (
+                    <>
+                      {" · "}
+                      <strong>
+                        {b.utilization >= 1
+                          ? "budget already exhausted"
+                          : `runs out ${b.forecast.exhaustionDate.slice(0, 10)}`}
+                      </strong>
+                    </>
+                  ) : (
+                    " · stays within budget this period"
+                  )}
+                </>
+              ) : (
+                "No recent spend"
+              )}
+            </div>
           </div>
         );
       })}
