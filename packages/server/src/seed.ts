@@ -117,8 +117,14 @@ await db.withTransaction(async () => {
     const weekday = new Date(dayStart).getUTCDay();
     const volumeFactor = weekday === 0 || weekday === 6 ? 0.6 : 1;
 
+    // A deliberate incident 6 days ago: a runaway retry loop in the RAG
+    // pipeline multiplies its traffic for one day, so the anomaly detector
+    // and its contributor attribution have something real to find.
+    const incidentFactor = day === 6 ? 9 : 1;
+
     for (const p of profiles) {
-      const calls = Math.round(randInt(...p.callsPerDay) * volumeFactor);
+      const spiking = incidentFactor > 1 && p.project === "rag-search";
+      const calls = Math.round(randInt(...p.callsPerDay) * volumeFactor * (spiking ? incidentFactor : 1));
       for (let i = 0; i < calls; i++) {
         const ts = new Date(dayStart + randInt(0, 86_399_000)).toISOString();
         let promptTokens = randInt(...p.promptTokens);

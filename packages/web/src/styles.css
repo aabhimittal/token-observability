@@ -319,7 +319,9 @@ body {
   border-bottom: 0;
 }
 
-.rec .badge {
+/* Every status badge pairs an icon with a word, so the layout belongs on the
+   base class rather than on one panel's variant. */
+.badge {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -445,6 +447,62 @@ body {
   width: 10px;
   height: 10px;
   border-radius: 2px;
+}
+
+/* Round swatch for point/marker annotations, matching the mark's shape. */
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+/* Cost anomalies */
+.anomaly-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.anomaly {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--grid);
+}
+
+.anomaly:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.anomaly-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.anomaly-day {
+  font-weight: 600;
+}
+
+.anomaly-cost {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.anomaly-delta,
+.anomaly-detail {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.anomaly-detail {
+  margin-top: 3px;
+}
+
+.b-runway {
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin-top: 2px;
 }
 
 /* Where tokens go */

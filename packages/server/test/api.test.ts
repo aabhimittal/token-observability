@@ -28,12 +28,19 @@ afterAll(() => {
 });
 
 describe("API", () => {
-  it("responds to health checks with the backend name", async () => {
+  it("responds to health checks with the backend and rollup state", async () => {
     const res = await fetch(`${base}/health`);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { status: string; backend: string };
+    const body = (await res.json()) as {
+      status: string;
+      backend: string;
+      rolledThrough: string | null;
+      rawPrunedBefore: string | null;
+    };
     expect(body.status).toBe("ok");
     expect(body.backend).toBe("sqlite");
+    expect(body.rolledThrough).toBeNull();
+    expect(body.rawPrunedBefore).toBeNull();
   });
 
   it("ingests a single event and computes cost from the catalog", async () => {
@@ -106,6 +113,37 @@ describe("API", () => {
     expect(res.status).toBe(400);
   });
 
+  it("serves anomalies", async () => {
+    const res = await fetch(`${base}/anomalies`);
+    expect(res.status).toBe(200);
+    expect(Array.isArray(((await res.json()) as { anomalies: unknown[] }).anomalies)).toBe(true);
+  });
+
+  it("reports and runs rollup maintenance", async () => {
+    const state = await fetch(`${base}/maintenance/rollup`);
+    expect(state.status).toBe(200);
+    expect(await state.json()).toMatchObject({ rolledThrough: "", rawPrunedBefore: "" });
+
+    const run = await fetch(`${base}/maintenance/rollup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(run.status).toBe(200);
+    const body = (await run.json()) as { daysRolled: string[]; rawEventsPruned: number };
+    expect(Array.isArray(body.daysRolled)).toBe(true);
+    expect(body.rawEventsPruned).toBe(0);
+  });
+
+  it("rejects an out-of-range retention window", async () => {
+    const res = await fetch(`${base}/maintenance/rollup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ retentionDays: -5 }),
+    });
+    expect(res.status).toBe(400);
+  });
+
   it("manages budgets", async () => {
     const create = await fetch(`${base}/budgets`, {
       method: "POST",
@@ -113,10 +151,19 @@ describe("API", () => {
       body: JSON.stringify({ project: "chat-app", period: "monthly", limitUsd: 500 }),
     });
     expect(create.status).toBe(201);
-    const body = (await create.json()) as { budgets: Array<{ id: number; project: string; spendUsd: number }> };
+    const body = (await create.json()) as {
+      budgets: Array<{
+        id: number;
+        project: string;
+        spendUsd: number;
+        forecast: { burnRateUsdPerDay: number; daysToExhaustion: number | null };
+      }>;
+    };
     const budget = body.budgets.find((b) => b.project === "chat-app");
     expect(budget).toBeDefined();
     expect(budget!.spendUsd).toBeGreaterThan(0);
+    expect(budget!.forecast).toBeDefined();
+    expect(typeof budget!.forecast.burnRateUsdPerDay).toBe("number");
 
     const del = await fetch(`${base}/budgets/${budget!.id}`, { method: "DELETE" });
     expect(del.status).toBe(204);
@@ -148,17 +195,26 @@ describe("API", () => {
     const create = await fetch(`${base}/alerts/channels`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: "https://example.com/hook", secret: "hook-secret-1" }),
+      body: JSON.stringify({
+        url: "https://example.com/hook",
+        secret: "hook-secret-1",
+        minSeverity: "critical",
+        projectFilter: "chat-app",
+        format: "slack",
+      }),
     });
     expect(create.status).toBe(201);
-    const created = (await create.json()) as { id: number; hasSecret: boolean };
+    const created = (await create.json()) as { id: number; hasSecret: boolean; format: string };
     expect(created.hasSecret).toBe(true);
+    expect(created.format).toBe("slack");
 
     const list = await fetch(`${base}/alerts/channels`);
     const channels = ((await list.json()) as { channels: Array<Record<string, unknown>> }).channels;
     expect(channels).toHaveLength(1);
     expect(channels[0].hasSecret).toBe(true);
     expect(channels[0].secret).toBeUndefined();
+    expect(channels[0].minSeverity).toBe("critical");
+    expect(channels[0].projectFilter).toBe("chat-app");
 
     const check = await fetch(`${base}/alerts/check`, { method: "POST" });
     expect(check.status).toBe(200);

@@ -13,7 +13,7 @@
  * await lens.flush(); // before process exit
  * ```
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export interface TokenLensOptions {
   /** TokenLens server base URL, e.g. http://localhost:8787 */
@@ -26,8 +26,21 @@ export interface TokenLensOptions {
   batchSize?: number;
   /** max ms an event may sit in the buffer (default 5000; 0 disables the timer) */
   flushIntervalMs?: number;
+  /**
+   * Cap on buffered events when the server is unreachable (default 10000).
+   * Past it the oldest events are dropped, so an outage costs telemetry
+   * rather than the host process's memory.
+   */
+  maxBufferedEvents?: number;
+  /**
+   * Attach a generated idempotency key to every event so a retried flush is
+   * deduplicated server-side rather than double-counting spend (default true).
+   */
+  idempotency?: boolean;
   /** called when a flush fails after retry; defaults to console.error */
   onError?: (err: unknown) => void;
+  /** called when buffered events are dropped after `maxBufferedEvents` */
+  onDrop?: (droppedCount: number) => void;
 }
 
 export interface UsageEvent {
@@ -44,6 +57,8 @@ export interface UsageEvent {
   latencyMs?: number;
   costUsd?: number;
   promptHash?: string;
+  /** idempotency key; generated automatically unless `idempotency: false` */
+  dedupeKey?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -83,17 +98,30 @@ export class TokenLens {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly batchSize: number;
   private readonly flushIntervalMs: number;
+  private readonly maxBufferedEvents: number;
+  private readonly idempotency: boolean;
   private readonly onError: (err: unknown) => void;
+  private readonly onDrop: (dropped: number) => void;
 
   constructor(private readonly opts: TokenLensOptions) {
     this.batchSize = opts.batchSize ?? 20;
     this.flushIntervalMs = opts.flushIntervalMs ?? 5000;
+    this.maxBufferedEvents = opts.maxBufferedEvents ?? 10_000;
+    this.idempotency = opts.idempotency ?? true;
     this.onError = opts.onError ?? ((err) => console.error("[tokenlens] flush failed:", err));
+    this.onDrop =
+      opts.onDrop ?? ((n) => console.error(`[tokenlens] buffer full, dropped ${n} event(s)`));
   }
 
   /** Queue a usage event. Flushes automatically by batch size / interval. */
   record(event: UsageEvent): void {
-    this.buffer.push({ ts: new Date().toISOString(), project: this.opts.project, ...event });
+    this.buffer.push({
+      ts: new Date().toISOString(),
+      project: this.opts.project,
+      ...(this.idempotency ? { dedupeKey: randomUUID() } : {}),
+      ...event,
+    });
+    this.trim();
     if (this.buffer.length >= this.batchSize) {
       void this.flush();
     } else if (this.flushIntervalMs > 0 && !this.timer) {
@@ -141,9 +169,22 @@ export class TokenLens {
         throw new Error(`TokenLens ingest failed: HTTP ${res.status} ${await res.text()}`);
       }
     } catch (err) {
-      // Return events to the buffer so a later flush can retry.
+      // Return events to the buffer so a later flush can retry. Delivery is
+      // therefore at-least-once: the server may already have committed a
+      // batch whose response we never saw. Per-event dedupe keys are what
+      // make that retry safe.
       this.buffer = events.concat(this.buffer);
+      this.trim();
       this.onError(err);
+    }
+  }
+
+  /** Drop the oldest events once the buffer exceeds its cap. */
+  private trim(): void {
+    const excess = this.buffer.length - this.maxBufferedEvents;
+    if (excess > 0) {
+      this.buffer.splice(0, excess);
+      this.onDrop(excess);
     }
   }
 

@@ -1,5 +1,6 @@
 import type {
   AlertHistoryRow,
+  Anomaly,
   BreakdownRow,
   BudgetStatus,
   Recommendation,
@@ -31,6 +32,7 @@ export const api = {
   breakdown: (f: QueryFilters, by: string, orderBy: "cost" | "tokens" = "cost") =>
     get<{ rows: BreakdownRow[] }>(`/api/v1/metrics/breakdown?${qs(f, { by, orderBy })}`),
   alertHistory: () => get<{ alerts: AlertHistoryRow[] }>("/api/v1/alerts/history?limit=10"),
+  anomalies: (f: QueryFilters) => get<{ anomalies: Anomaly[] }>(`/api/v1/anomalies?${qs(f)}`),
   recommendations: (f: QueryFilters) =>
     get<{ recommendations: Recommendation[] }>(`/api/v1/recommendations?${qs(f)}`),
   budgets: () => get<{ budgets: BudgetStatus[] }>("/api/v1/budgets"),

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type QueryFilters } from "./api";
 import type {
   AlertHistoryRow,
+  Anomaly,
   BreakdownRow,
   BudgetStatus,
   Recommendation,
@@ -13,6 +14,7 @@ import { TimeSeriesChart } from "./components/TimeSeriesChart";
 import { BreakdownTable } from "./components/BreakdownTable";
 import { RecommendationsPanel } from "./components/RecommendationsPanel";
 import { BudgetsPanel, RecentAlerts } from "./components/BudgetsPanel";
+import { AnomaliesPanel } from "./components/AnomaliesPanel";
 import { TokenCompositionChart } from "./components/TokenCompositionChart";
 import { WhereTokensGo, type TokenDimension } from "./components/WhereTokensGo";
 import { compact, ms, pct, usd } from "./format";
@@ -31,6 +33,7 @@ interface Data {
   recommendations: Recommendation[];
   budgets: BudgetStatus[];
   alerts: AlertHistoryRow[];
+  anomalies: Anomaly[];
 }
 
 export default function App() {
@@ -58,8 +61,9 @@ export default function App() {
       api.recommendations(f),
       api.budgets(),
       api.alertHistory().catch(() => ({ alerts: [] as AlertHistoryRow[] })),
+      api.anomalies(f).catch(() => ({ anomalies: [] as Anomaly[] })),
     ])
-      .then(([summary, ts, bd, tokensBy, recs, budgets, alerts]) => {
+      .then(([summary, ts, bd, tokensBy, recs, budgets, alerts, anomalies]) => {
         if (cancelled) return;
         setData({
           summary,
@@ -69,6 +73,7 @@ export default function App() {
           recommendations: recs.recommendations,
           budgets: budgets.budgets,
           alerts: alerts.alerts,
+          anomalies: anomalies.anomalies,
         });
         setError(null);
       })
@@ -160,12 +165,18 @@ export default function App() {
               value={(p) => p.costUsd}
               formatValue={usd}
               seriesName="Spend"
+              anomalies={new Map((data?.anomalies ?? []).map((a) => [a.day, a.direction]))}
             />
           </div>
           <div className="card">
             <h2>Token composition per day</h2>
             <TokenCompositionChart points={data?.points ?? []} />
           </div>
+        </div>
+
+        <div className="card" style={{ marginBottom: 16 }}>
+          <h2>Cost anomalies</h2>
+          <AnomaliesPanel anomalies={data?.anomalies ?? []} />
         </div>
 
         <div className="card" style={{ marginBottom: 16 }}>

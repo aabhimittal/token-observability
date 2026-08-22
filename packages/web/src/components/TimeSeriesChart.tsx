@@ -7,7 +7,19 @@ interface Props {
   value: (p: TimeseriesPoint) => number;
   formatValue: (n: number) => string;
   seriesName: string;
+  /** bucket -> anomaly direction; marked on the line and named in the tooltip */
+  anomalies?: Map<string, "spike" | "drop">;
 }
+
+/**
+ * Status colors, not a categorical slot — an anomaly is a state of a day, not
+ * another series. They are always paired with the legend chip and the tooltip
+ * row below, so the marker never carries the meaning by color alone.
+ */
+const ANOMALY_COLOR: Record<"spike" | "drop", string> = {
+  spike: "var(--status-critical)",
+  drop: "var(--status-serious)",
+};
 
 const W = 640;
 const H = 220;
@@ -23,7 +35,7 @@ function niceTicks(max: number): number[] {
   return ticks;
 }
 
-export function TimeSeriesChart({ points, value, formatValue, seriesName }: Props) {
+export function TimeSeriesChart({ points, value, formatValue, seriesName, anomalies }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
 
@@ -107,12 +119,33 @@ export function TimeSeriesChart({ points, value, formatValue, seriesName }: Prop
         {/* end marker with surface ring */}
         <circle cx={xs[xs.length - 1]} cy={ys[ys.length - 1]} r={6} fill="var(--surface-1)" />
         <circle cx={xs[xs.length - 1]} cy={ys[ys.length - 1]} r={4} fill="var(--series-1)" />
+        {/* anomalous days: 10px marker on a 2px surface ring */}
+        {anomalies &&
+          points.map((p, i) => {
+            const direction = anomalies.get(p.bucket);
+            if (!direction) return null;
+            return (
+              <g key={`anomaly-${p.bucket}`}>
+                <circle cx={xs[i]} cy={ys[i]} r={7} fill="var(--surface-1)" />
+                <circle cx={xs[i]} cy={ys[i]} r={5} fill={ANOMALY_COLOR[direction]} />
+              </g>
+            );
+          })}
         {/* crosshair */}
         {h != null && (
           <g>
             <line x1={xs[h]} x2={xs[h]} y1={M.top} y2={baseline} stroke="var(--baseline)" strokeWidth={1} />
             <circle cx={xs[h]} cy={ys[h]} r={6} fill="var(--surface-1)" />
-            <circle cx={xs[h]} cy={ys[h]} r={4} fill="var(--series-1)" />
+            <circle
+              cx={xs[h]}
+              cy={ys[h]}
+              r={4}
+              fill={
+                anomalies?.get(points[h].bucket)
+                  ? ANOMALY_COLOR[anomalies.get(points[h].bucket)!]
+                  : "var(--series-1)"
+              }
+            />
           </g>
         )}
       </svg>
@@ -135,6 +168,37 @@ export function TimeSeriesChart({ points, value, formatValue, seriesName }: Prop
             <span className="t-key" style={{ background: "transparent" }} />
             <span className="t-series">{points[h].events.toLocaleString()} calls</span>
           </div>
+          {anomalies?.get(points[h].bucket) && (
+            <div className="t-row">
+              <span
+                className="t-key"
+                style={{ background: ANOMALY_COLOR[anomalies.get(points[h].bucket)!] }}
+              />
+              <span className="t-series">
+                {anomalies.get(points[h].bucket) === "spike" ? "Cost spike" : "Sharp drop"}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+      {anomalies && anomalies.size > 0 && (
+        <div className="legend" role="list" aria-label="Chart annotations">
+          <span className="legend-item" role="listitem">
+            <span
+              className="legend-dot"
+              style={{ background: "var(--status-critical)" }}
+              aria-hidden="true"
+            />
+            Cost spike
+          </span>
+          <span className="legend-item" role="listitem">
+            <span
+              className="legend-dot"
+              style={{ background: "var(--status-serious)" }}
+              aria-hidden="true"
+            />
+            Sharp drop
+          </span>
         </div>
       )}
     </div>
